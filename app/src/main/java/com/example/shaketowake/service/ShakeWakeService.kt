@@ -24,6 +24,7 @@ import com.example.shaketowake.MainActivity
 import com.example.shaketowake.R
 import com.example.shaketowake.prefs.AppPreferences
 import com.example.shaketowake.prefs.ShakeSettings
+import com.example.shaketowake.sensor.BackTapDetector
 import com.example.shaketowake.sensor.ShakeDetector
 import com.example.shaketowake.volume.VolumeCombo
 import com.example.shaketowake.volume.VolumeComboDetector
@@ -40,11 +41,14 @@ class ShakeWakeService : Service(), SensorEventListener {
     private lateinit var volumeWakeController: VolumeWakeController
 
     private var accelerometer: Sensor? = null
+    private var gyroscope: Sensor? = null
     private var proximitySensor: Sensor? = null
     private var partialWakeLock: PowerManager.WakeLock? = null
 
     private var isScreenOffMode = false
     private var isAccelerometerRegistered = false
+    private var registeredAccelDelay: Int = -1
+    private var isGyroscopeRegistered = false
     private var isVolumeControllerActive = false
     private var isProximityRegistered = false
     private var isProximityNear = false
@@ -55,6 +59,10 @@ class ShakeWakeService : Service(), SensorEventListener {
         handleShakeDetected()
     }
 
+    private val backTapDetector = BackTapDetector {
+        handleBackTapDetected()
+    }
+
     private val volumeComboDetector = VolumeComboDetector {
         handleVolumeComboDetected()
     }
@@ -63,11 +71,14 @@ class ShakeWakeService : Service(), SensorEventListener {
         val prev = currentSettings
         currentSettings = updated
         shakeDetector.thresholdG = updated.thresholdG
+        backTapDetector.thresholdG = updated.backTapThresholdG
+        backTapDetector.requiredTaps = updated.backTapCount.count
         volumeComboDetector.combo = updated.volumeCombo
         volumeComboDetector.maxIntervalMs = updated.volumeIntervalMs
 
         val triggersChanged =
             updated.shakeWakeEnabled != prev.shakeWakeEnabled ||
+                updated.backTapEnabled != prev.backTapEnabled ||
                 updated.volumeWakeEnabled != prev.volumeWakeEnabled ||
                 updated.pocketProtection != prev.pocketProtection
         if (triggersChanged && isScreenOffMode) {
@@ -77,6 +88,8 @@ class ShakeWakeService : Service(), SensorEventListener {
         val notificationChanged =
             updated.shakeWakeEnabled != prev.shakeWakeEnabled ||
                 updated.thresholdG != prev.thresholdG ||
+                updated.backTapEnabled != prev.backTapEnabled ||
+                updated.backTapCount != prev.backTapCount ||
                 updated.volumeWakeEnabled != prev.volumeWakeEnabled ||
                 updated.volumeCombo != prev.volumeCombo
         if (notificationChanged && isRunning) {
@@ -101,6 +114,7 @@ class ShakeWakeService : Service(), SensorEventListener {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY)
         partialWakeLock = powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
@@ -111,6 +125,8 @@ class ShakeWakeService : Service(), SensorEventListener {
 
         currentSettings = prefs.getSettings()
         shakeDetector.thresholdG = currentSettings.thresholdG
+        backTapDetector.thresholdG = currentSettings.backTapThresholdG
+        backTapDetector.requiredTaps = currentSettings.backTapCount.count
         volumeComboDetector.combo = currentSettings.volumeCombo
         volumeComboDetector.maxIntervalMs = currentSettings.volumeIntervalMs
         volumeWakeController = VolumeWakeController(this, volumeComboDetector)
@@ -165,10 +181,24 @@ class ShakeWakeService : Service(), SensorEventListener {
         when (event.sensor.type) {
             Sensor.TYPE_ACCELEROMETER -> {
                 if (event.values.size >= 3) {
-                    shakeDetector.onAccelerometerSample(
-                        x = event.values[0],
-                        y = event.values[1],
-                        z = event.values[2],
+                    val x = event.values[0]
+                    val y = event.values[1]
+                    val z = event.values[2]
+                    val ts = event.timestamp
+                    if (currentSettings.shakeWakeEnabled) {
+                        shakeDetector.onAccelerometerSample(x, y, z, ts)
+                    }
+                    if (currentSettings.backTapEnabled) {
+                        backTapDetector.onAccelerometerSample(x, y, z, ts)
+                    }
+                }
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                if (currentSettings.backTapEnabled && event.values.size >= 3) {
+                    backTapDetector.onGyroscopeSample(
+                        gx = event.values[0],
+                        gy = event.values[1],
+                        gz = event.values[2],
                         timestampNs = event.timestamp
                     )
                 }
@@ -188,6 +218,17 @@ class ShakeWakeService : Service(), SensorEventListener {
             return
         }
         Log.i(LOG_TAG, "Shake detected! Attempting to wake screen")
+        volumeWakeController.stop()
+        isVolumeControllerActive = false
+        ScreenWaker.wakeScreen(this, vibrate = currentSettings.vibrateOnWake)
+    }
+
+    private fun handleBackTapDetected() {
+        if (isBlockedByPocketProtection()) {
+            Log.i(LOG_TAG, "Back tap ignored because proximity sensor reports near (pocket protection)")
+            return
+        }
+        Log.i(LOG_TAG, "Back tap (${currentSettings.backTapCount.count}x) detected! Waking screen")
         volumeWakeController.stop()
         isVolumeControllerActive = false
         ScreenWaker.wakeScreen(this, vibrate = currentSettings.vibrateOnWake)
@@ -217,40 +258,64 @@ class ShakeWakeService : Service(), SensorEventListener {
         isScreenOffMode = true
         isProximityNear = false
         shakeDetector.reset()
+        backTapDetector.reset()
         volumeComboDetector.reset()
         syncActiveScreenOffMonitors()
 
         Log.i(
             LOG_TAG,
             "Screen-off monitoring started (shake=${currentSettings.shakeWakeEnabled}, " +
-                "threshold=${currentSettings.thresholdG}G, volume=${currentSettings.volumeWakeEnabled}, " +
-                "combo=${currentSettings.volumeCombo.id})"
+                "threshold=${currentSettings.thresholdG}G, backTap=${currentSettings.backTapEnabled}, " +
+                "backTap=${currentSettings.backTapCount.count}x@${currentSettings.backTapThresholdG}G, " +
+                "volume=${currentSettings.volumeWakeEnabled}, combo=${currentSettings.volumeCombo.id})"
         )
     }
 
     private fun syncActiveScreenOffMonitors() {
         val accel = accelerometer
+        val gyro = gyroscope
         val wantShake = isScreenOffMode && currentSettings.shakeWakeEnabled && accel != null
+        val wantBackTap = isScreenOffMode && currentSettings.backTapEnabled && accel != null
+        val wantAccel = wantShake || wantBackTap
+        val wantGyro = wantBackTap && gyro != null
         val wantVolume = isScreenOffMode && currentSettings.volumeWakeEnabled
 
         // Manage partial wake lock before registering sensors/media session.
-        if (wantShake || wantVolume) {
+        if (wantAccel || wantVolume) {
             val wakeLock = partialWakeLock
             if (wakeLock != null && !wakeLock.isHeld) {
                 wakeLock.acquire()
             }
         }
 
-        if (wantShake && !isAccelerometerRegistered) {
+        // SENSOR_DELAY_GAME (~50 Hz) captures crisp 20-40 ms back taps while staying well under
+        // Android 12's 200 Hz cap; drop to SENSOR_DELAY_UI (~16.6 Hz) when Shake-only.
+        val desiredAccelDelay =
+            if (wantBackTap) SensorManager.SENSOR_DELAY_GAME else SensorManager.SENSOR_DELAY_UI
+
+        if (wantAccel && (!isAccelerometerRegistered || registeredAccelDelay != desiredAccelDelay)) {
+            if (isAccelerometerRegistered) {
+                sensorManager.unregisterListener(this, accel)
+            }
             shakeDetector.reset()
-            // SENSOR_DELAY_UI (~16.6 Hz) cuts wakeups by ~3x compared to SENSOR_DELAY_GAME
-            // while reliably capturing >= 80 ms shake peaks.
-            sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+            backTapDetector.reset()
+            sensorManager.registerListener(this, accel, desiredAccelDelay)
             isAccelerometerRegistered = true
-        } else if (!wantShake && isAccelerometerRegistered) {
+            registeredAccelDelay = desiredAccelDelay
+        } else if (!wantAccel && isAccelerometerRegistered) {
             sensorManager.unregisterListener(this, accel)
             isAccelerometerRegistered = false
+            registeredAccelDelay = -1
             shakeDetector.reset()
+            backTapDetector.reset()
+        }
+
+        if (wantGyro && !isGyroscopeRegistered) {
+            sensorManager.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME)
+            isGyroscopeRegistered = true
+        } else if (!wantGyro && isGyroscopeRegistered) {
+            sensorManager.unregisterListener(this, gyro)
+            isGyroscopeRegistered = false
         }
 
         if (wantVolume && !isVolumeControllerActive) {
@@ -271,13 +336,19 @@ class ShakeWakeService : Service(), SensorEventListener {
 
     private fun stopScreenOffMonitoring() {
         val hadActive =
-            isScreenOffMode || isAccelerometerRegistered || isVolumeControllerActive || isProximityRegistered
+            isScreenOffMode ||
+                isAccelerometerRegistered ||
+                isGyroscopeRegistered ||
+                isVolumeControllerActive ||
+                isProximityRegistered
 
         isScreenOffMode = false
-        if (isAccelerometerRegistered || isProximityRegistered) {
+        if (isAccelerometerRegistered || isGyroscopeRegistered || isProximityRegistered) {
             sensorManager.unregisterListener(this)
         }
         isAccelerometerRegistered = false
+        registeredAccelDelay = -1
+        isGyroscopeRegistered = false
         isProximityRegistered = false
         isProximityNear = false
 
@@ -285,6 +356,7 @@ class ShakeWakeService : Service(), SensorEventListener {
         isVolumeControllerActive = false
 
         shakeDetector.reset()
+        backTapDetector.reset()
         volumeComboDetector.reset()
         releasePartialWakeLock()
 
@@ -380,20 +452,23 @@ class ShakeWakeService : Service(), SensorEventListener {
             stopIntent
         ).build()
 
-        val hasShake = settings.shakeWakeEnabled && accelerometer != null
-        val hasVolume = settings.volumeWakeEnabled
-        val formattedThreshold = String.format(Locale.US, "%.1f", settings.thresholdG)
-        val comboName = getString(comboShortLabelRes(settings.volumeCombo))
+        val activeTriggers = mutableListOf<String>()
+        if (settings.shakeWakeEnabled && accelerometer != null) {
+            val formattedThreshold = String.format(Locale.US, "%.1f", settings.thresholdG)
+            activeTriggers.add(getString(R.string.notification_part_shake, formattedThreshold))
+        }
+        if (settings.backTapEnabled && accelerometer != null) {
+            activeTriggers.add(getString(R.string.notification_part_back_tap, settings.backTapCount.count))
+        }
+        if (settings.volumeWakeEnabled) {
+            val comboName = getString(comboShortLabelRes(settings.volumeCombo))
+            activeTriggers.add(getString(R.string.notification_part_volume, comboName))
+        }
 
-        val contentText = when {
-            hasShake && hasVolume ->
-                getString(R.string.notification_text_both, formattedThreshold, comboName)
-            hasShake ->
-                getString(R.string.notification_text, formattedThreshold)
-            hasVolume ->
-                getString(R.string.notification_text_volume, comboName)
-            else ->
-                getString(R.string.notification_text_paused)
+        val contentText = if (activeTriggers.isEmpty()) {
+            getString(R.string.notification_text_paused)
+        } else {
+            activeTriggers.joinToString(separator = " • ")
         }
 
         return Notification.Builder(this, CHANNEL_ID)

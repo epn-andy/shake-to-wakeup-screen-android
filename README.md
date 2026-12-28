@@ -13,11 +13,12 @@ Previously, the Jetpack Compose + AndroidX debug build was `9.2 MB`.
 
 ## Features
 
-- **Screen-off shake detection**: `ShakeWakeService` registers the accelerometer at `SENSOR_DELAY_UI` (~16.6 Hz, ~3× fewer wakeups than `SENSOR_DELAY_GAME`) **only while the screen is off** (`ACTION_SCREEN_OFF` → `ACTION_SCREEN_ON`).
+- **Back tap wake (Pixel Quick Tap style)**: Wake the turned-off screen with a **Double tap** (default) or **Triple tap** on the back of your phone. `BackTapDetector` uses a sampling-rate-independent 1st-order high-pass filter, Z-axis impulse dominance, and optional gyroscope rotation suppression to reject lateral bumps, flips, and shakes.
+- **Screen-off shake detection**: `ShakeWakeService` registers the accelerometer **only while the screen is off** (`ACTION_SCREEN_OFF` → `ACTION_SCREEN_ON`) using adaptive polling (`SENSOR_DELAY_GAME` ~50 Hz when Back Tap is enabled, dropping to `SENSOR_DELAY_UI` ~16.6 Hz when Shake-only).
 - **Volume button combination wake (screen-off only)**: Wake the turned-off screen with a configurable volume button combination (**Double-click Down** by default, plus **Double-click Up**, **Triple-click Down**, **Down then Up**, or **Up then Down**) and adjustable click gap (`250–900 ms`). Built with pure framework `MediaSession` + `VolumeProvider` + silent `AudioTrack` (zero AccessibilityService needed), and completely released the instant the screen turns on so volume buttons behave 100% normally during active use.
-- **Zero-allocation detectors**: `ShakeDetector` (with `0.85 × thresholdG` rising-edge hysteresis) and `VolumeComboDetector` use primitive state with no heap allocations on sensor/key callbacks.
+- **Zero-allocation detectors**: `ShakeDetector`, `BackTapDetector`, and `VolumeComboDetector` use primitive state with no heap allocations on sensor/key callbacks.
 - **Reliable screen wake**: Uses `PowerManager.WakeLock` with `ACQUIRE_CAUSES_WAKEUP` so it wakes the display directly from the foreground service on Android 8–15+ without requiring overlay permissions.
-- **Independent toggles**: Enable Shake Wake, Volume Button Wake, or both simultaneously.
+- **Independent toggles & live testers**: Enable Shake Wake, Back Tap Wake, Volume Button Wake, or any combination simultaneously, with live G-force and Z-axis tap impulse meters in the app.
 - **Pocket protection**: Optional proximity sensor check prevents accidental wakes inside a pocket or bag.
 - **Haptic feedback**: Optional brief `45 ms` vibration when a gesture wakes the screen.
 - **Start on boot**: Optionally resume monitoring automatically after reboot or app update.
@@ -28,7 +29,8 @@ Previously, the Jetpack Compose + AndroidX debug build was `9.2 MB`.
 1. When you tap **Start Shake to Wake**, `ShakeWakeService` starts as a foreground service (`specialUse`) with a low-priority persistent notification and a **Stop** action.
 2. While the screen is on, sensor listeners are unregistered, `VolumeWakeController` is stopped, and no partial wake lock is held — volume buttons act 100% normally.
 3. When the screen turns off, the service acquires a non-reference-counted `PARTIAL_WAKE_LOCK` and starts whichever wake triggers are enabled:
-   - **Shake**: registers the accelerometer at `SENSOR_DELAY_UI` and triggers after **2 rising-edge peaks** above threshold (`80 ms+` apart within `600 ms`).
+   - **Shake**: triggers after **2 rising-edge peaks** above threshold (`80 ms+` apart within `600 ms`).
+   - **Back Tap**: registers the accelerometer at `SENSOR_DELAY_GAME` (~50 Hz) plus the gyroscope (if available) to suppress flips/rotations, and triggers on **2 or 3 Z-axis dominant high-pass impulses** (`110–550 ms` apart).
    - **Volume**: starts a silent zero-PCM `AudioTrack` loop (no audio focus requested) paired with an active remote `MediaSession` + `VolumeProvider` (plus a passive `VOLUME_CHANGED_ACTION` fallback when external audio/calls are active).
 4. On trigger, `VolumeWakeController` stops immediately so volume buttons return to normal right away, and `ScreenWaker` turns on the display (with optional `45 ms` vibration).
 
@@ -88,7 +90,15 @@ adb emu sensor set acceleration 0:9.81:0 && sleep 0.2
 adb emu sensor set acceleration -28:9.81:0 && sleep 0.2
 adb emu sensor set acceleration 0:9.81:0 && sleep 2
 
-# Test 2: Simulate fast double-click Volume Down
+# Test 2: Simulate double back tap (two Z-axis impulses)
+adb shell input keyevent 223 && sleep 2
+adb emu sensor set acceleration 0:9.81:0 && sleep 0.2
+adb emu sensor set acceleration 0:9.81:7.0 && sleep 0.08
+adb emu sensor set acceleration 0:9.81:0 && sleep 0.22
+adb emu sensor set acceleration 0:9.81:7.0 && sleep 0.08
+adb emu sensor set acceleration 0:9.81:0 && sleep 2
+
+# Test 3: Simulate fast double-click Volume Down
 adb shell input keyevent 223 && sleep 2
 adb emu event send EV_KEY:KEY_VOLUMEDOWN:1 EV_SYN:0:0 EV_KEY:KEY_VOLUMEDOWN:0 EV_SYN:0:0
 sleep 0.18

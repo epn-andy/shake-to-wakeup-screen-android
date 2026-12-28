@@ -30,6 +30,8 @@ import android.widget.Switch
 import android.widget.TextView
 import com.example.shaketowake.prefs.AppPreferences
 import com.example.shaketowake.prefs.ShakeSettings
+import com.example.shaketowake.sensor.BackTapCount
+import com.example.shaketowake.sensor.BackTapDetector
 import com.example.shaketowake.sensor.ShakeDetector
 import com.example.shaketowake.service.ShakeWakeService
 import com.example.shaketowake.volume.VolumeCombo
@@ -44,6 +46,7 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var powerManager: PowerManager
 
     private var accelerometer: Sensor? = null
+    private var gyroscope: Sensor? = null
     private var hasProximitySensor = false
 
     private lateinit var cardNoAccel: View
@@ -59,6 +62,14 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var tvLiveG: TextView
     private lateinit var progressLiveG: ProgressBar
     private lateinit var tvShakeDetected: TextView
+    private lateinit var switchBackTap: Switch
+    private lateinit var spinnerBackTapCount: Spinner
+    private lateinit var tvBackTapSensitivityLabel: TextView
+    private lateinit var tvBackTapThresholdValue: TextView
+    private lateinit var seekBackTapThreshold: SeekBar
+    private lateinit var tvLiveBackTapG: TextView
+    private lateinit var progressLiveBackTapG: ProgressBar
+    private lateinit var tvBackTapDetected: TextView
     private lateinit var switchVolumeWake: Switch
     private lateinit var spinnerVolumeCombo: Spinner
     private lateinit var tvVolumeIntervalValue: TextView
@@ -71,19 +82,32 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var cardBattery: View
     private lateinit var btnBattery: Button
 
+    private val backTapCountEntries = BackTapCount.entries
     private val comboEntries = VolumeCombo.entries
-    private var isBindingSpinner = false
+    private var isBindingBackTapSpinner = false
+    private var isBindingVolumeSpinner = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private val hideBadgeRunnable = Runnable {
+    private val hideShakeBadgeRunnable = Runnable {
         tvShakeDetected.visibility = View.GONE
+    }
+    private val hideBackTapBadgeRunnable = Runnable {
+        tvBackTapDetected.visibility = View.GONE
     }
 
     private val previewDetector = ShakeDetector {
         uiHandler.post {
             tvShakeDetected.visibility = View.VISIBLE
-            uiHandler.removeCallbacks(hideBadgeRunnable)
-            uiHandler.postDelayed(hideBadgeRunnable, BADGE_DURATION_MS)
+            uiHandler.removeCallbacks(hideShakeBadgeRunnable)
+            uiHandler.postDelayed(hideShakeBadgeRunnable, BADGE_DURATION_MS)
+        }
+    }
+
+    private val previewBackTapDetector = BackTapDetector {
+        uiHandler.post {
+            tvBackTapDetected.visibility = View.VISIBLE
+            uiHandler.removeCallbacks(hideBackTapBadgeRunnable)
+            uiHandler.postDelayed(hideBackTapBadgeRunnable, BADGE_DURATION_MS)
         }
     }
 
@@ -103,9 +127,11 @@ class MainActivity : Activity(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         hasProximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY) != null
 
         bindViews()
+        setupBackTapCountSpinner()
         setupVolumeComboSpinner()
         configureListeners()
 
@@ -114,6 +140,8 @@ class MainActivity : Activity(), SensorEventListener {
         if (!hasAccelerometer) {
             switchShakeWake.isEnabled = false
             switchShakeWake.isChecked = false
+            switchBackTap.isEnabled = false
+            switchBackTap.isChecked = false
         }
 
         if (!hasProximitySensor) {
@@ -138,8 +166,12 @@ class MainActivity : Activity(), SensorEventListener {
         renderBatteryCard()
 
         previewDetector.reset()
+        previewBackTapDetector.reset()
         accelerometer?.let { sensor ->
-            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+        }
+        gyroscope?.let { sensor ->
+            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
         }
     }
 
@@ -147,30 +179,54 @@ class MainActivity : Activity(), SensorEventListener {
         sensorManager.unregisterListener(this)
         ShakeWakeService.removeRunningListener(runningListener)
         prefs.removeListener(settingsListener)
-        uiHandler.removeCallbacks(hideBadgeRunnable)
+        uiHandler.removeCallbacks(hideShakeBadgeRunnable)
+        uiHandler.removeCallbacks(hideBackTapBadgeRunnable)
         super.onPause()
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
         event ?: return
-        if (event.sensor.type != Sensor.TYPE_ACCELEROMETER || event.values.size < 3) return
+        when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (event.values.size < 3) return
+                val x = event.values[0]
+                val y = event.values[1]
+                val z = event.values[2]
+                val ts = event.timestamp
 
-        val gForce = previewDetector.onAccelerometerSample(
-            x = event.values[0],
-            y = event.values[1],
-            z = event.values[2],
-            timestampNs = event.timestamp
-        )
+                val gForce = previewDetector.onAccelerometerSample(x, y, z, ts)
+                tvLiveG.text = String.format(Locale.US, "%.2f G", gForce)
+                val scaledShake = (gForce * 100f).roundToInt().coerceIn(0, progressLiveG.max)
+                progressLiveG.progress = scaledShake
+                val shakeBarColor = if (gForce >= previewDetector.thresholdG) {
+                    getColor(R.color.primary)
+                } else {
+                    getColor(R.color.text_secondary)
+                }
+                progressLiveG.progressTintList = ColorStateList.valueOf(shakeBarColor)
 
-        tvLiveG.text = String.format(Locale.US, "%.2f G", gForce)
-        val scaled = (gForce * 100f).roundToInt().coerceIn(0, progressLiveG.max)
-        progressLiveG.progress = scaled
-        val barColor = if (gForce >= previewDetector.thresholdG) {
-            getColor(R.color.primary)
-        } else {
-            getColor(R.color.text_secondary)
+                val zImpulseG = previewBackTapDetector.onAccelerometerSample(x, y, z, ts)
+                tvLiveBackTapG.text = String.format(Locale.US, "%.2f G", zImpulseG)
+                val scaledTap = (zImpulseG * 100f).roundToInt().coerceIn(0, progressLiveBackTapG.max)
+                progressLiveBackTapG.progress = scaledTap
+                val tapBarColor = if (zImpulseG >= previewBackTapDetector.thresholdG) {
+                    getColor(R.color.primary)
+                } else {
+                    getColor(R.color.text_secondary)
+                }
+                progressLiveBackTapG.progressTintList = ColorStateList.valueOf(tapBarColor)
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                if (event.values.size >= 3) {
+                    previewBackTapDetector.onGyroscopeSample(
+                        gx = event.values[0],
+                        gy = event.values[1],
+                        gz = event.values[2],
+                        timestampNs = event.timestamp
+                    )
+                }
+            }
         }
-        progressLiveG.progressTintList = ColorStateList.valueOf(barColor)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -201,6 +257,14 @@ class MainActivity : Activity(), SensorEventListener {
         tvLiveG = findViewById(R.id.tv_live_g)
         progressLiveG = findViewById(R.id.progress_live_g)
         tvShakeDetected = findViewById(R.id.tv_shake_detected)
+        switchBackTap = findViewById(R.id.switch_back_tap)
+        spinnerBackTapCount = findViewById(R.id.spinner_back_tap_count)
+        tvBackTapSensitivityLabel = findViewById(R.id.tv_back_tap_sensitivity_label)
+        tvBackTapThresholdValue = findViewById(R.id.tv_back_tap_threshold_value)
+        seekBackTapThreshold = findViewById(R.id.seek_back_tap_threshold)
+        tvLiveBackTapG = findViewById(R.id.tv_live_back_tap_g)
+        progressLiveBackTapG = findViewById(R.id.progress_live_back_tap_g)
+        tvBackTapDetected = findViewById(R.id.tv_back_tap_detected)
         switchVolumeWake = findViewById(R.id.switch_volume_wake)
         spinnerVolumeCombo = findViewById(R.id.spinner_volume_combo)
         tvVolumeIntervalValue = findViewById(R.id.tv_volume_interval_value)
@@ -213,6 +277,15 @@ class MainActivity : Activity(), SensorEventListener {
         cardBattery = findViewById(R.id.card_battery)
         btnBattery = findViewById(R.id.btn_battery)
         tvLiveG.text = String.format(Locale.US, "%.2f G", 0f)
+        tvLiveBackTapG.text = String.format(Locale.US, "%.2f G", 0f)
+    }
+
+    private fun setupBackTapCountSpinner() {
+        val labels = backTapCountEntries.map { entry -> getString(backTapCountLabelRes(entry)) }
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerBackTapCount.adapter = adapter
     }
 
     private fun setupVolumeComboSpinner() {
@@ -251,6 +324,43 @@ class MainActivity : Activity(), SensorEventListener {
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
 
+        switchBackTap.setOnCheckedChangeListener { _, isChecked ->
+            if (accelerometer != null && prefs.getSettings().backTapEnabled != isChecked) {
+                prefs.setBackTapEnabled(isChecked)
+            }
+        }
+
+        spinnerBackTapCount.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                if (isBindingBackTapSpinner) return
+                val selected = backTapCountEntries.getOrNull(position) ?: return
+                if (prefs.getSettings().backTapCount != selected) {
+                    previewBackTapDetector.requiredTaps = selected.count
+                    prefs.setBackTapCount(selected)
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        seekBackTapThreshold.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val thresholdG = progressToBackTapThresholdG(progress)
+                previewBackTapDetector.thresholdG = thresholdG
+                renderBackTapThreshold(thresholdG)
+                prefs.setBackTapThresholdG(thresholdG)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
         switchVolumeWake.setOnCheckedChangeListener { _, isChecked ->
             if (prefs.getSettings().volumeWakeEnabled != isChecked) {
                 prefs.setVolumeWakeEnabled(isChecked)
@@ -264,7 +374,7 @@ class MainActivity : Activity(), SensorEventListener {
                 position: Int,
                 id: Long
             ) {
-                if (isBindingSpinner) return
+                if (isBindingVolumeSpinner) return
                 val selected = comboEntries.getOrNull(position) ?: return
                 if (prefs.getSettings().volumeCombo != selected) {
                     prefs.setVolumeCombo(selected)
@@ -350,6 +460,28 @@ class MainActivity : Activity(), SensorEventListener {
         }
         renderThreshold(settings.thresholdG)
 
+        val backTapChecked = hasAccelerometer && settings.backTapEnabled
+        if (switchBackTap.isChecked != backTapChecked) {
+            switchBackTap.isChecked = backTapChecked
+        }
+        spinnerBackTapCount.isEnabled = backTapChecked
+        seekBackTapThreshold.isEnabled = backTapChecked
+
+        previewBackTapDetector.requiredTaps = settings.backTapCount.count
+        val tapCountIndex = backTapCountEntries.indexOf(settings.backTapCount).coerceAtLeast(0)
+        if (spinnerBackTapCount.selectedItemPosition != tapCountIndex) {
+            isBindingBackTapSpinner = true
+            spinnerBackTapCount.setSelection(tapCountIndex)
+            isBindingBackTapSpinner = false
+        }
+
+        previewBackTapDetector.thresholdG = settings.backTapThresholdG
+        val backTapProgress = backTapThresholdGToProgress(settings.backTapThresholdG)
+        if (seekBackTapThreshold.progress != backTapProgress) {
+            seekBackTapThreshold.progress = backTapProgress
+        }
+        renderBackTapThreshold(settings.backTapThresholdG)
+
         if (switchVolumeWake.isChecked != settings.volumeWakeEnabled) {
             switchVolumeWake.isChecked = settings.volumeWakeEnabled
         }
@@ -358,9 +490,9 @@ class MainActivity : Activity(), SensorEventListener {
 
         val comboIndex = comboEntries.indexOf(settings.volumeCombo).coerceAtLeast(0)
         if (spinnerVolumeCombo.selectedItemPosition != comboIndex) {
-            isBindingSpinner = true
+            isBindingVolumeSpinner = true
             spinnerVolumeCombo.setSelection(comboIndex)
-            isBindingSpinner = false
+            isBindingVolumeSpinner = false
         }
 
         val intervalProgress = intervalMsToProgress(settings.volumeIntervalMs)
@@ -380,7 +512,8 @@ class MainActivity : Activity(), SensorEventListener {
             switchBoot.isChecked = settings.startOnBoot
         }
 
-        btnToggleService.isEnabled = hasAccelerometer || settings.volumeWakeEnabled || ShakeWakeService.isRunning
+        btnToggleService.isEnabled =
+            hasAccelerometer || settings.volumeWakeEnabled || ShakeWakeService.isRunning
     }
 
     private fun renderThreshold(thresholdG: Float) {
@@ -393,8 +526,23 @@ class MainActivity : Activity(), SensorEventListener {
         tvThresholdValue.text = String.format(Locale.US, "%.1f G", thresholdG)
     }
 
+    private fun renderBackTapThreshold(thresholdG: Float) {
+        val labelRes = when {
+            thresholdG < 0.40f -> R.string.back_tap_sensitivity_light
+            thresholdG <= 0.65f -> R.string.back_tap_sensitivity_balanced
+            else -> R.string.back_tap_sensitivity_firm
+        }
+        tvBackTapSensitivityLabel.setText(labelRes)
+        tvBackTapThresholdValue.text = String.format(Locale.US, "%.2f G", thresholdG)
+    }
+
     private fun renderVolumeInterval(intervalMs: Long) {
         tvVolumeIntervalValue.text = String.format(Locale.US, "%d ms", intervalMs)
+    }
+
+    private fun backTapCountLabelRes(count: BackTapCount): Int = when (count) {
+        BackTapCount.DOUBLE -> R.string.back_tap_double
+        BackTapCount.TRIPLE -> R.string.back_tap_triple
     }
 
     private fun comboLabelRes(combo: VolumeCombo): Int = when (combo) {
@@ -446,6 +594,15 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun thresholdGToProgress(thresholdG: Float): Int =
         ((thresholdG - ShakeDetector.MIN_THRESHOLD_G) * 10f).roundToInt().coerceIn(0, seekThreshold.max)
+
+    private fun progressToBackTapThresholdG(progress: Int): Float =
+        (BackTapDetector.MIN_THRESHOLD_G + progress * BackTapDetector.STEP_G)
+            .coerceIn(BackTapDetector.MIN_THRESHOLD_G, BackTapDetector.MAX_THRESHOLD_G)
+
+    private fun backTapThresholdGToProgress(thresholdG: Float): Int =
+        ((thresholdG - BackTapDetector.MIN_THRESHOLD_G) / BackTapDetector.STEP_G)
+            .roundToInt()
+            .coerceIn(0, seekBackTapThreshold.max)
 
     private fun progressToIntervalMs(progress: Int): Long =
         (VolumeComboDetector.MIN_INTERVAL_MS + progress * VolumeComboDetector.INTERVAL_STEP_MS)
