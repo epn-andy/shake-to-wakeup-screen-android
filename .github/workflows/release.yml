@@ -1,0 +1,88 @@
+name: Build and Release APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Custom version (e.g. 1.1.0). Leave blank for automatic 1.0.<run_number>."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Determine release version
+        id: version
+        env:
+          RAW_INPUT: ${{ inputs.version }}
+        run: |
+          if [ -n "$RAW_INPUT" ]; then
+            VERSION_NAME="${RAW_INPUT#v}"
+            VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          else
+            VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+            VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          fi
+          TAG_NAME="v${VERSION_NAME}"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Run unit tests, lint, and build APKs
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease lintDebug --no-daemon
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p dist
+          TAG="${{ steps.version.outputs.tag_name }}"
+          cp app/build/outputs/apk/release/app-release.apk "dist/shake-to-wake-${TAG}-release.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/shake-to-wake-${TAG}-debug.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/*.apk \
+              dist/SHA256SUMS.txt \
+              --target "${{ github.sha }}" \
+              --title "Shake to Wake ${TAG}" \
+              --generate-notes
+          fi
