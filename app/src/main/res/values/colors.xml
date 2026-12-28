@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#006494</color>
+
+    <color name="bg_screen">#F3F7FB</color>
+    <color name="bg_card">#FFFFFF</color>
+    <color name="stroke_card">#DCE4EC</color>
+    <color name="bg_hero_active">#CBE6FF</color>
+    <color name="text_hero_active">#001E30</color>
+    <color name="bg_hero_inactive">#E3E9EF</color>
+    <color name="text_hero_inactive">#263038</color>
+    <color name="dot_active">#006494</color>
+    <color name="dot_inactive">#737E87</color>
+    <color name="primary">#006494</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="danger">#BA1A1A</color>
+    <color name="text_primary">#181C20</color>
+    <color name="text_secondary">#50606E</color>
+    <color name="bg_warning">#FFDAD6</color>
+    <color name="text_warning">#410002</color>
+    <color name="bg_battery">#D8EAF9</color>
+    <color name="text_battery">#0C1D29</color>
+    <color name="divider">#E1E7ED</color>
+</resources>

@@ -1,0 +1,346 @@
+package com.example.shaketowake.service
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import com.example.shaketowake.MainActivity
+import com.example.shaketowake.R
+import com.example.shaketowake.prefs.AppPreferences
+import com.example.shaketowake.prefs.ShakeSettings
+import com.example.shaketowake.sensor.ShakeDetector
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
+
+class ShakeWakeService : Service(), SensorEventListener {
+
+    private lateinit var prefs: AppPreferences
+    private lateinit var sensorManager: SensorManager
+    private lateinit var powerManager: PowerManager
+    private lateinit var notificationManager: NotificationManager
+
+    private var accelerometer: Sensor? = null
+    private var proximitySensor: Sensor? = null
+    private var partialWakeLock: PowerManager.WakeLock? = null
+
+    private var isMonitoringSensors = false
+    private var isProximityRegistered = false
+    private var isProximityNear = false
+    private var isScreenReceiverRegistered = false
+    private var currentSettings = ShakeSettings()
+
+    private val shakeDetector = ShakeDetector {
+        handleShakeDetected()
+    }
+
+    private val settingsListener: (ShakeSettings) -> Unit = { updated ->
+        val thresholdChanged = updated.thresholdG != currentSettings.thresholdG
+        val pocketChanged = updated.pocketProtection != currentSettings.pocketProtection
+        currentSettings = updated
+        shakeDetector.thresholdG = updated.thresholdG
+
+        if (pocketChanged && isMonitoringSensors) {
+            updateProximityListenerRegistration()
+        }
+        if (thresholdChanged && isRunning) {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(updated.thresholdG))
+        }
+    }
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> startScreenOffMonitoring()
+                Intent.ACTION_SCREEN_ON -> stopScreenOffMonitoring()
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = AppPreferences.getInstance(this)
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY)
+        partialWakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            SENSOR_WAKE_LOCK_TAG
+        ).apply {
+            setReferenceCounted(false)
+        }
+
+        currentSettings = prefs.getSettings()
+        shakeDetector.thresholdG = currentSettings.thresholdG
+
+        createNotificationChannel()
+        registerScreenStateReceiver()
+        prefs.addListener(settingsListener)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            Log.i(LOG_TAG, "Stopping ShakeWakeService")
+            prefs.setServiceEnabled(false)
+            stopForegroundAndSelf()
+            return START_NOT_STICKY
+        }
+
+        prefs.setServiceEnabled(true)
+        val notification = buildNotification(currentSettings.thresholdG)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        setRunning(true)
+
+        if (!powerManager.isInteractive) {
+            startScreenOffMonitoring()
+        } else {
+            stopScreenOffMonitoring()
+        }
+
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        prefs.removeListener(settingsListener)
+        stopScreenOffMonitoring()
+        unregisterScreenStateReceiver()
+        setRunning(false)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event ?: return
+        when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (event.values.size >= 3) {
+                    shakeDetector.onAccelerometerSample(
+                        x = event.values[0],
+                        y = event.values[1],
+                        z = event.values[2],
+                        timestampNs = event.timestamp
+                    )
+                }
+            }
+            Sensor.TYPE_PROXIMITY -> {
+                val maxRange = event.sensor.maximumRange
+                isProximityNear = event.values.isNotEmpty() && event.values[0] < maxRange
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    private fun handleShakeDetected() {
+        if (currentSettings.pocketProtection && proximitySensor != null && isProximityNear) {
+            Log.i(LOG_TAG, "Shake ignored because proximity sensor reports near (pocket protection)")
+            return
+        }
+        Log.i(LOG_TAG, "Shake detected! Attempting to wake screen")
+        ScreenWaker.wakeScreen(this, vibrate = currentSettings.vibrateOnWake)
+    }
+
+    private fun startScreenOffMonitoring() {
+        if (isMonitoringSensors) return
+        val accel = accelerometer ?: return
+
+        isMonitoringSensors = true
+        isProximityNear = false
+        shakeDetector.reset()
+
+        val wakeLock = partialWakeLock
+        if (wakeLock != null && !wakeLock.isHeld) {
+            wakeLock.acquire()
+        }
+
+        // SENSOR_DELAY_UI (~16.6 Hz) cuts wakeups by ~3x compared to SENSOR_DELAY_GAME
+        // while reliably capturing >= 80 ms shake peaks.
+        sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+        updateProximityListenerRegistration()
+        Log.i(LOG_TAG, "Screen-off monitoring started (threshold=${currentSettings.thresholdG}G)")
+    }
+
+    private fun stopScreenOffMonitoring() {
+        if (!isMonitoringSensors) {
+            releasePartialWakeLock()
+            return
+        }
+
+        isMonitoringSensors = false
+        sensorManager.unregisterListener(this)
+        isProximityRegistered = false
+        isProximityNear = false
+        shakeDetector.reset()
+        releasePartialWakeLock()
+        Log.i(LOG_TAG, "Screen-off monitoring stopped")
+    }
+
+    private fun updateProximityListenerRegistration() {
+        val sensor = proximitySensor ?: return
+        val shouldRegister = currentSettings.pocketProtection && isMonitoringSensors
+
+        if (shouldRegister && !isProximityRegistered) {
+            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+            isProximityRegistered = true
+        } else if (!shouldRegister && isProximityRegistered) {
+            sensorManager.unregisterListener(this, sensor)
+            isProximityRegistered = false
+            isProximityNear = false
+        }
+    }
+
+    private fun releasePartialWakeLock() {
+        val wakeLock = partialWakeLock ?: return
+        if (wakeLock.isHeld) {
+            wakeLock.release()
+        }
+    }
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerScreenStateReceiver() {
+        if (isScreenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenStateReceiver, filter)
+        }
+        isScreenReceiverRegistered = true
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!isScreenReceiverRegistered) return
+        runCatching { unregisterReceiver(screenStateReceiver) }
+        isScreenReceiverRegistered = false
+    }
+
+    private fun stopForegroundAndSelf() {
+        stopScreenOffMonitoring()
+        setRunning(false)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notification_channel_description)
+            setShowBadge(false)
+        }
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(thresholdG: Float): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ShakeWakeService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopAction = Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_notification),
+            getString(R.string.action_stop),
+            stopIntent
+        ).build()
+
+        val formattedThreshold = String.format(Locale.US, "%.1f", thresholdG)
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(R.string.notification_text, formattedThreshold))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setContentIntent(openAppIntent)
+            .addAction(stopAction)
+            .build()
+    }
+
+    companion object {
+        private const val LOG_TAG = "ShakeToWake"
+        const val ACTION_START = "com.example.shaketowake.action.START"
+        const val ACTION_STOP = "com.example.shaketowake.action.STOP"
+
+        private const val CHANNEL_ID = "shake_to_wake_service"
+        private const val NOTIFICATION_ID = 1001
+        private const val SENSOR_WAKE_LOCK_TAG = "ShakeToWake:SensorMonitorLock"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        private val runningListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+
+        fun addRunningListener(listener: (Boolean) -> Unit) {
+            runningListeners.add(listener)
+        }
+
+        fun removeRunningListener(listener: (Boolean) -> Unit) {
+            runningListeners.remove(listener)
+        }
+
+        private fun setRunning(running: Boolean) {
+            isRunning = running
+            for (listener in runningListeners) {
+                listener(running)
+            }
+        }
+
+        fun start(context: Context) {
+            val intent = Intent(context, ShakeWakeService::class.java).apply {
+                action = ACTION_START
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, ShakeWakeService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+}
