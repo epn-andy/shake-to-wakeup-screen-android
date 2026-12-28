@@ -25,6 +25,9 @@ import com.example.shaketowake.R
 import com.example.shaketowake.prefs.AppPreferences
 import com.example.shaketowake.prefs.ShakeSettings
 import com.example.shaketowake.sensor.ShakeDetector
+import com.example.shaketowake.volume.VolumeCombo
+import com.example.shaketowake.volume.VolumeComboDetector
+import com.example.shaketowake.volume.VolumeWakeController
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -34,12 +37,15 @@ class ShakeWakeService : Service(), SensorEventListener {
     private lateinit var sensorManager: SensorManager
     private lateinit var powerManager: PowerManager
     private lateinit var notificationManager: NotificationManager
+    private lateinit var volumeWakeController: VolumeWakeController
 
     private var accelerometer: Sensor? = null
     private var proximitySensor: Sensor? = null
     private var partialWakeLock: PowerManager.WakeLock? = null
 
-    private var isMonitoringSensors = false
+    private var isScreenOffMode = false
+    private var isAccelerometerRegistered = false
+    private var isVolumeControllerActive = false
     private var isProximityRegistered = false
     private var isProximityNear = false
     private var isScreenReceiverRegistered = false
@@ -49,17 +55,32 @@ class ShakeWakeService : Service(), SensorEventListener {
         handleShakeDetected()
     }
 
+    private val volumeComboDetector = VolumeComboDetector {
+        handleVolumeComboDetected()
+    }
+
     private val settingsListener: (ShakeSettings) -> Unit = { updated ->
-        val thresholdChanged = updated.thresholdG != currentSettings.thresholdG
-        val pocketChanged = updated.pocketProtection != currentSettings.pocketProtection
+        val prev = currentSettings
         currentSettings = updated
         shakeDetector.thresholdG = updated.thresholdG
+        volumeComboDetector.combo = updated.volumeCombo
+        volumeComboDetector.maxIntervalMs = updated.volumeIntervalMs
 
-        if (pocketChanged && isMonitoringSensors) {
-            updateProximityListenerRegistration()
+        val triggersChanged =
+            updated.shakeWakeEnabled != prev.shakeWakeEnabled ||
+                updated.volumeWakeEnabled != prev.volumeWakeEnabled ||
+                updated.pocketProtection != prev.pocketProtection
+        if (triggersChanged && isScreenOffMode) {
+            syncActiveScreenOffMonitors()
         }
-        if (thresholdChanged && isRunning) {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification(updated.thresholdG))
+
+        val notificationChanged =
+            updated.shakeWakeEnabled != prev.shakeWakeEnabled ||
+                updated.thresholdG != prev.thresholdG ||
+                updated.volumeWakeEnabled != prev.volumeWakeEnabled ||
+                updated.volumeCombo != prev.volumeCombo
+        if (notificationChanged && isRunning) {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(updated))
         }
     }
 
@@ -90,6 +111,9 @@ class ShakeWakeService : Service(), SensorEventListener {
 
         currentSettings = prefs.getSettings()
         shakeDetector.thresholdG = currentSettings.thresholdG
+        volumeComboDetector.combo = currentSettings.volumeCombo
+        volumeComboDetector.maxIntervalMs = currentSettings.volumeIntervalMs
+        volumeWakeController = VolumeWakeController(this, volumeComboDetector)
 
         createNotificationChannel()
         registerScreenStateReceiver()
@@ -105,7 +129,7 @@ class ShakeWakeService : Service(), SensorEventListener {
         }
 
         prefs.setServiceEnabled(true)
-        val notification = buildNotification(currentSettings.thresholdG)
+        val notification = buildNotification(currentSettings)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -159,52 +183,122 @@ class ShakeWakeService : Service(), SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     private fun handleShakeDetected() {
-        if (currentSettings.pocketProtection && proximitySensor != null && isProximityNear) {
+        if (isBlockedByPocketProtection()) {
             Log.i(LOG_TAG, "Shake ignored because proximity sensor reports near (pocket protection)")
             return
         }
         Log.i(LOG_TAG, "Shake detected! Attempting to wake screen")
+        volumeWakeController.stop()
+        isVolumeControllerActive = false
         ScreenWaker.wakeScreen(this, vibrate = currentSettings.vibrateOnWake)
     }
 
-    private fun startScreenOffMonitoring() {
-        if (isMonitoringSensors) return
-        val accel = accelerometer ?: return
-
-        isMonitoringSensors = true
-        isProximityNear = false
-        shakeDetector.reset()
-
-        val wakeLock = partialWakeLock
-        if (wakeLock != null && !wakeLock.isHeld) {
-            wakeLock.acquire()
+    private fun handleVolumeComboDetected() {
+        if (isBlockedByPocketProtection()) {
+            Log.i(LOG_TAG, "Volume combo ignored because proximity sensor reports near (pocket protection)")
+            return
         }
-
-        // SENSOR_DELAY_UI (~16.6 Hz) cuts wakeups by ~3x compared to SENSOR_DELAY_GAME
-        // while reliably capturing >= 80 ms shake peaks.
-        sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
-        updateProximityListenerRegistration()
-        Log.i(LOG_TAG, "Screen-off monitoring started (threshold=${currentSettings.thresholdG}G)")
+        Log.i(LOG_TAG, "Volume combo (${currentSettings.volumeCombo.id}) detected! Waking screen")
+        // Immediately release volume routing so hardware volume keys act normally right away.
+        volumeWakeController.stop()
+        isVolumeControllerActive = false
+        ScreenWaker.wakeScreen(this, vibrate = currentSettings.vibrateOnWake)
     }
 
-    private fun stopScreenOffMonitoring() {
-        if (!isMonitoringSensors) {
-            releasePartialWakeLock()
+    private fun isBlockedByPocketProtection(): Boolean =
+        currentSettings.pocketProtection && proximitySensor != null && isProximityNear
+
+    private fun startScreenOffMonitoring() {
+        if (isScreenOffMode) {
+            syncActiveScreenOffMonitors()
             return
         }
 
-        isMonitoringSensors = false
-        sensorManager.unregisterListener(this)
-        isProximityRegistered = false
+        isScreenOffMode = true
         isProximityNear = false
         shakeDetector.reset()
+        volumeComboDetector.reset()
+        syncActiveScreenOffMonitors()
+
+        Log.i(
+            LOG_TAG,
+            "Screen-off monitoring started (shake=${currentSettings.shakeWakeEnabled}, " +
+                "threshold=${currentSettings.thresholdG}G, volume=${currentSettings.volumeWakeEnabled}, " +
+                "combo=${currentSettings.volumeCombo.id})"
+        )
+    }
+
+    private fun syncActiveScreenOffMonitors() {
+        val accel = accelerometer
+        val wantShake = isScreenOffMode && currentSettings.shakeWakeEnabled && accel != null
+        val wantVolume = isScreenOffMode && currentSettings.volumeWakeEnabled
+
+        // Manage partial wake lock before registering sensors/media session.
+        if (wantShake || wantVolume) {
+            val wakeLock = partialWakeLock
+            if (wakeLock != null && !wakeLock.isHeld) {
+                wakeLock.acquire()
+            }
+        }
+
+        if (wantShake && !isAccelerometerRegistered) {
+            shakeDetector.reset()
+            // SENSOR_DELAY_UI (~16.6 Hz) cuts wakeups by ~3x compared to SENSOR_DELAY_GAME
+            // while reliably capturing >= 80 ms shake peaks.
+            sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+            isAccelerometerRegistered = true
+        } else if (!wantShake && isAccelerometerRegistered) {
+            sensorManager.unregisterListener(this, accel)
+            isAccelerometerRegistered = false
+            shakeDetector.reset()
+        }
+
+        if (wantVolume && !isVolumeControllerActive) {
+            volumeComboDetector.reset()
+            volumeWakeController.start()
+            isVolumeControllerActive = volumeWakeController.isStarted
+        } else if (!wantVolume && isVolumeControllerActive) {
+            volumeWakeController.stop()
+            isVolumeControllerActive = false
+        }
+
+        updateProximityListenerRegistration()
+
+        if (!isAccelerometerRegistered && !isVolumeControllerActive) {
+            releasePartialWakeLock()
+        }
+    }
+
+    private fun stopScreenOffMonitoring() {
+        val hadActive =
+            isScreenOffMode || isAccelerometerRegistered || isVolumeControllerActive || isProximityRegistered
+
+        isScreenOffMode = false
+        if (isAccelerometerRegistered || isProximityRegistered) {
+            sensorManager.unregisterListener(this)
+        }
+        isAccelerometerRegistered = false
+        isProximityRegistered = false
+        isProximityNear = false
+
+        volumeWakeController.stop()
+        isVolumeControllerActive = false
+
+        shakeDetector.reset()
+        volumeComboDetector.reset()
         releasePartialWakeLock()
-        Log.i(LOG_TAG, "Screen-off monitoring stopped")
+
+        if (hadActive) {
+            Log.i(LOG_TAG, "Screen-off monitoring stopped")
+        }
     }
 
     private fun updateProximityListenerRegistration() {
         val sensor = proximitySensor ?: return
-        val shouldRegister = currentSettings.pocketProtection && isMonitoringSensors
+        val shouldRegister =
+            isScreenOffMode &&
+                currentSettings.pocketProtection &&
+                (isAccelerometerRegistered || isVolumeControllerActive)
 
         if (shouldRegister && !isProximityRegistered) {
             sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
@@ -263,7 +357,7 @@ class ShakeWakeService : Service(), SensorEventListener {
         notificationManager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(thresholdG: Float): Notification {
+    private fun buildNotification(settings: ShakeSettings): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
@@ -286,17 +380,40 @@ class ShakeWakeService : Service(), SensorEventListener {
             stopIntent
         ).build()
 
-        val formattedThreshold = String.format(Locale.US, "%.1f", thresholdG)
+        val hasShake = settings.shakeWakeEnabled && accelerometer != null
+        val hasVolume = settings.volumeWakeEnabled
+        val formattedThreshold = String.format(Locale.US, "%.1f", settings.thresholdG)
+        val comboName = getString(comboShortLabelRes(settings.volumeCombo))
+
+        val contentText = when {
+            hasShake && hasVolume ->
+                getString(R.string.notification_text_both, formattedThreshold, comboName)
+            hasShake ->
+                getString(R.string.notification_text, formattedThreshold)
+            hasVolume ->
+                getString(R.string.notification_text_volume, comboName)
+            else ->
+                getString(R.string.notification_text_paused)
+        }
+
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text, formattedThreshold))
+            .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setContentIntent(openAppIntent)
             .addAction(stopAction)
             .build()
+    }
+
+    private fun comboShortLabelRes(combo: VolumeCombo): Int = when (combo) {
+        VolumeCombo.DOUBLE_DOWN -> R.string.volume_combo_double_down
+        VolumeCombo.DOUBLE_UP -> R.string.volume_combo_double_up
+        VolumeCombo.TRIPLE_DOWN -> R.string.volume_combo_triple_down
+        VolumeCombo.DOWN_THEN_UP -> R.string.volume_combo_down_up
+        VolumeCombo.UP_THEN_DOWN -> R.string.volume_combo_up_down
     }
 
     companion object {

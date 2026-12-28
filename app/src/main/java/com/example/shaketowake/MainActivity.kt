@@ -19,16 +19,21 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
+import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import com.example.shaketowake.prefs.AppPreferences
 import com.example.shaketowake.prefs.ShakeSettings
 import com.example.shaketowake.sensor.ShakeDetector
 import com.example.shaketowake.service.ShakeWakeService
+import com.example.shaketowake.volume.VolumeCombo
+import com.example.shaketowake.volume.VolumeComboDetector
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -47,12 +52,17 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var tvStatusTitle: TextView
     private lateinit var tvStatusDesc: TextView
     private lateinit var btnToggleService: Button
+    private lateinit var switchShakeWake: Switch
     private lateinit var tvSensitivityLabel: TextView
     private lateinit var tvThresholdValue: TextView
     private lateinit var seekThreshold: SeekBar
     private lateinit var tvLiveG: TextView
     private lateinit var progressLiveG: ProgressBar
     private lateinit var tvShakeDetected: TextView
+    private lateinit var switchVolumeWake: Switch
+    private lateinit var spinnerVolumeCombo: Spinner
+    private lateinit var tvVolumeIntervalValue: TextView
+    private lateinit var seekVolumeInterval: SeekBar
     private lateinit var switchVibrate: Switch
     private lateinit var tvPocketTitle: TextView
     private lateinit var tvPocketSubtitle: TextView
@@ -60,6 +70,9 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var switchBoot: Switch
     private lateinit var cardBattery: View
     private lateinit var btnBattery: Button
+
+    private val comboEntries = VolumeCombo.entries
+    private var isBindingSpinner = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val hideBadgeRunnable = Runnable {
@@ -93,11 +106,15 @@ class MainActivity : Activity(), SensorEventListener {
         hasProximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY) != null
 
         bindViews()
+        setupVolumeComboSpinner()
         configureListeners()
 
         val hasAccelerometer = accelerometer != null
         cardNoAccel.visibility = if (hasAccelerometer) View.GONE else View.VISIBLE
-        seekThreshold.isEnabled = hasAccelerometer
+        if (!hasAccelerometer) {
+            switchShakeWake.isEnabled = false
+            switchShakeWake.isChecked = false
+        }
 
         if (!hasProximitySensor) {
             switchPocket.isEnabled = false
@@ -177,12 +194,17 @@ class MainActivity : Activity(), SensorEventListener {
         tvStatusTitle = findViewById(R.id.tv_status_title)
         tvStatusDesc = findViewById(R.id.tv_status_desc)
         btnToggleService = findViewById(R.id.btn_toggle_service)
+        switchShakeWake = findViewById(R.id.switch_shake_wake)
         tvSensitivityLabel = findViewById(R.id.tv_sensitivity_label)
         tvThresholdValue = findViewById(R.id.tv_threshold_value)
         seekThreshold = findViewById(R.id.seek_threshold)
         tvLiveG = findViewById(R.id.tv_live_g)
         progressLiveG = findViewById(R.id.progress_live_g)
         tvShakeDetected = findViewById(R.id.tv_shake_detected)
+        switchVolumeWake = findViewById(R.id.switch_volume_wake)
+        spinnerVolumeCombo = findViewById(R.id.spinner_volume_combo)
+        tvVolumeIntervalValue = findViewById(R.id.tv_volume_interval_value)
+        seekVolumeInterval = findViewById(R.id.seek_volume_interval)
         switchVibrate = findViewById(R.id.switch_vibrate)
         tvPocketTitle = findViewById(R.id.tv_pocket_title)
         tvPocketSubtitle = findViewById(R.id.tv_pocket_subtitle)
@@ -191,6 +213,14 @@ class MainActivity : Activity(), SensorEventListener {
         cardBattery = findViewById(R.id.card_battery)
         btnBattery = findViewById(R.id.btn_battery)
         tvLiveG.text = String.format(Locale.US, "%.2f G", 0f)
+    }
+
+    private fun setupVolumeComboSpinner() {
+        val labels = comboEntries.map { combo -> getString(comboLabelRes(combo)) }
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerVolumeCombo.adapter = adapter
     }
 
     private fun configureListeners() {
@@ -202,6 +232,12 @@ class MainActivity : Activity(), SensorEventListener {
             }
         }
 
+        switchShakeWake.setOnCheckedChangeListener { _, isChecked ->
+            if (accelerometer != null && prefs.getSettings().shakeWakeEnabled != isChecked) {
+                prefs.setShakeWakeEnabled(isChecked)
+            }
+        }
+
         seekThreshold.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
@@ -209,6 +245,41 @@ class MainActivity : Activity(), SensorEventListener {
                 previewDetector.thresholdG = thresholdG
                 renderThreshold(thresholdG)
                 prefs.setThresholdG(thresholdG)
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
+        switchVolumeWake.setOnCheckedChangeListener { _, isChecked ->
+            if (prefs.getSettings().volumeWakeEnabled != isChecked) {
+                prefs.setVolumeWakeEnabled(isChecked)
+            }
+        }
+
+        spinnerVolumeCombo.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                if (isBindingSpinner) return
+                val selected = comboEntries.getOrNull(position) ?: return
+                if (prefs.getSettings().volumeCombo != selected) {
+                    prefs.setVolumeCombo(selected)
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        seekVolumeInterval.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val intervalMs = progressToIntervalMs(progress)
+                renderVolumeInterval(intervalMs)
+                prefs.setVolumeIntervalMs(intervalMs)
             }
 
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
@@ -240,7 +311,8 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun renderServiceState(isRunning: Boolean) {
         val hasAccelerometer = accelerometer != null
-        btnToggleService.isEnabled = hasAccelerometer || isRunning
+        val volumeEnabled = prefs.getSettings().volumeWakeEnabled
+        btnToggleService.isEnabled = hasAccelerometer || volumeEnabled || isRunning
 
         if (isRunning) {
             cardHero.setBackgroundResource(R.drawable.bg_hero_active)
@@ -264,12 +336,38 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun renderSettings(settings: ShakeSettings) {
+        val hasAccelerometer = accelerometer != null
+        val shakeChecked = hasAccelerometer && settings.shakeWakeEnabled
+        if (switchShakeWake.isChecked != shakeChecked) {
+            switchShakeWake.isChecked = shakeChecked
+        }
+        seekThreshold.isEnabled = shakeChecked
+
         previewDetector.thresholdG = settings.thresholdG
         val targetProgress = thresholdGToProgress(settings.thresholdG)
         if (seekThreshold.progress != targetProgress) {
             seekThreshold.progress = targetProgress
         }
         renderThreshold(settings.thresholdG)
+
+        if (switchVolumeWake.isChecked != settings.volumeWakeEnabled) {
+            switchVolumeWake.isChecked = settings.volumeWakeEnabled
+        }
+        spinnerVolumeCombo.isEnabled = settings.volumeWakeEnabled
+        seekVolumeInterval.isEnabled = settings.volumeWakeEnabled
+
+        val comboIndex = comboEntries.indexOf(settings.volumeCombo).coerceAtLeast(0)
+        if (spinnerVolumeCombo.selectedItemPosition != comboIndex) {
+            isBindingSpinner = true
+            spinnerVolumeCombo.setSelection(comboIndex)
+            isBindingSpinner = false
+        }
+
+        val intervalProgress = intervalMsToProgress(settings.volumeIntervalMs)
+        if (seekVolumeInterval.progress != intervalProgress) {
+            seekVolumeInterval.progress = intervalProgress
+        }
+        renderVolumeInterval(settings.volumeIntervalMs)
 
         if (switchVibrate.isChecked != settings.vibrateOnWake) {
             switchVibrate.isChecked = settings.vibrateOnWake
@@ -281,6 +379,8 @@ class MainActivity : Activity(), SensorEventListener {
         if (switchBoot.isChecked != settings.startOnBoot) {
             switchBoot.isChecked = settings.startOnBoot
         }
+
+        btnToggleService.isEnabled = hasAccelerometer || settings.volumeWakeEnabled || ShakeWakeService.isRunning
     }
 
     private fun renderThreshold(thresholdG: Float) {
@@ -291,6 +391,18 @@ class MainActivity : Activity(), SensorEventListener {
         }
         tvSensitivityLabel.setText(labelRes)
         tvThresholdValue.text = String.format(Locale.US, "%.1f G", thresholdG)
+    }
+
+    private fun renderVolumeInterval(intervalMs: Long) {
+        tvVolumeIntervalValue.text = String.format(Locale.US, "%d ms", intervalMs)
+    }
+
+    private fun comboLabelRes(combo: VolumeCombo): Int = when (combo) {
+        VolumeCombo.DOUBLE_DOWN -> R.string.volume_combo_double_down
+        VolumeCombo.DOUBLE_UP -> R.string.volume_combo_double_up
+        VolumeCombo.TRIPLE_DOWN -> R.string.volume_combo_triple_down
+        VolumeCombo.DOWN_THEN_UP -> R.string.volume_combo_down_up
+        VolumeCombo.UP_THEN_DOWN -> R.string.volume_combo_up_down
     }
 
     private fun renderBatteryCard() {
@@ -334,6 +446,15 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun thresholdGToProgress(thresholdG: Float): Int =
         ((thresholdG - ShakeDetector.MIN_THRESHOLD_G) * 10f).roundToInt().coerceIn(0, seekThreshold.max)
+
+    private fun progressToIntervalMs(progress: Int): Long =
+        (VolumeComboDetector.MIN_INTERVAL_MS + progress * VolumeComboDetector.INTERVAL_STEP_MS)
+            .coerceIn(VolumeComboDetector.MIN_INTERVAL_MS, VolumeComboDetector.MAX_INTERVAL_MS)
+
+    private fun intervalMsToProgress(intervalMs: Long): Int =
+        ((intervalMs - VolumeComboDetector.MIN_INTERVAL_MS) / VolumeComboDetector.INTERVAL_STEP_MS)
+            .toInt()
+            .coerceIn(0, seekVolumeInterval.max)
 
     companion object {
         private const val REQ_POST_NOTIFICATIONS = 100

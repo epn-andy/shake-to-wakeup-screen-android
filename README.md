@@ -13,27 +13,29 @@ Previously, the Jetpack Compose + AndroidX debug build was `9.2 MB`.
 
 ## Features
 
-- **Ultra-low overhead screen-off monitoring**: `ShakeWakeService` registers the accelerometer at `SENSOR_DELAY_UI` (~16.6 Hz, ~3× fewer wakeups than `SENSOR_DELAY_GAME`) **only while the screen is off** (`ACTION_SCREEN_OFF` → `ACTION_SCREEN_ON`).
-- **Zero-allocation shake detector with hysteresis**: `ShakeDetector` uses primitive timestamps and float math with rising-edge hysteresis (drops below `0.85 × thresholdG` between peaks) so sustained acceleration or bumps do not false-trigger.
+- **Screen-off shake detection**: `ShakeWakeService` registers the accelerometer at `SENSOR_DELAY_UI` (~16.6 Hz, ~3× fewer wakeups than `SENSOR_DELAY_GAME`) **only while the screen is off** (`ACTION_SCREEN_OFF` → `ACTION_SCREEN_ON`).
+- **Volume button combination wake (screen-off only)**: Wake the turned-off screen with a configurable volume button combination (**Double-click Down** by default, plus **Double-click Up**, **Triple-click Down**, **Down then Up**, or **Up then Down**) and adjustable click gap (`250–900 ms`). Built with pure framework `MediaSession` + `VolumeProvider` + silent `AudioTrack` (zero AccessibilityService needed), and completely released the instant the screen turns on so volume buttons behave 100% normally during active use.
+- **Zero-allocation detectors**: `ShakeDetector` (with `0.85 × thresholdG` rising-edge hysteresis) and `VolumeComboDetector` use primitive state with no heap allocations on sensor/key callbacks.
 - **Reliable screen wake**: Uses `PowerManager.WakeLock` with `ACQUIRE_CAUSES_WAKEUP` so it wakes the display directly from the foreground service on Android 8–15+ without requiring overlay permissions.
-- **Adjustable sensitivity & live test**: Tune the threshold between `1.5 G` and `3.8 G` (default `2.3 G`) with a real-time G-force bar and shake detection badge.
+- **Independent toggles**: Enable Shake Wake, Volume Button Wake, or both simultaneously.
 - **Pocket protection**: Optional proximity sensor check prevents accidental wakes inside a pocket or bag.
-- **Haptic feedback**: Optional brief `45 ms` vibration when a shake wakes the screen.
+- **Haptic feedback**: Optional brief `45 ms` vibration when a gesture wakes the screen.
 - **Start on boot**: Optionally resume monitoring automatically after reboot or app update.
 - **Light & dark themes**: Pure platform Material day/night themes (`values/` and `values-night/`).
 
 ## How It Works
 
 1. When you tap **Start Shake to Wake**, `ShakeWakeService` starts as a foreground service (`specialUse`) with a low-priority persistent notification and a **Stop** action.
-2. While the screen is on, sensor listeners are unregistered and no partial wake lock is held.
-3. When the screen turns off, the service acquires a non-reference-counted `PARTIAL_WAKE_LOCK` and registers the accelerometer at `SENSOR_DELAY_UI`.
-4. `ShakeDetector` computes total acceleration magnitude in G and triggers a wake when **2 rising-edge peaks** above the configured threshold occur at least `80 ms` apart within a `600 ms` window, followed by a `1500 ms` cooldown.
-5. On wake, `ScreenWaker` turns on the display (and optionally vibrates for `45 ms`).
+2. While the screen is on, sensor listeners are unregistered, `VolumeWakeController` is stopped, and no partial wake lock is held — volume buttons act 100% normally.
+3. When the screen turns off, the service acquires a non-reference-counted `PARTIAL_WAKE_LOCK` and starts whichever wake triggers are enabled:
+   - **Shake**: registers the accelerometer at `SENSOR_DELAY_UI` and triggers after **2 rising-edge peaks** above threshold (`80 ms+` apart within `600 ms`).
+   - **Volume**: starts a silent zero-PCM `AudioTrack` loop (no audio focus requested) paired with an active remote `MediaSession` + `VolumeProvider` (plus a passive `VOLUME_CHANGED_ACTION` fallback when external audio/calls are active).
+4. On trigger, `VolumeWakeController` stops immediately so volume buttons return to normal right away, and `ScreenWaker` turns on the display (with optional `45 ms` vibration).
 
 ## Permissions Used
 
-- `WAKE_LOCK`: Keeps accelerometer readings alive while the screen is off and wakes the display on a shake.
-- `FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_SPECIAL_USE`: Keeps background shake monitoring alive reliably on Android 8–15+.
+- `WAKE_LOCK`: Keeps wake monitoring alive while the screen is off and wakes the display on a trigger.
+- `FOREGROUND_SERVICE` & `FOREGROUND_SERVICE_SPECIAL_USE`: Keeps background monitoring alive reliably on Android 8–15+.
 - `POST_NOTIFICATIONS`: Shows the ongoing service notification on Android 13+.
 - `VIBRATE`: Optional brief vibration feedback when waking the screen.
 - `RECEIVE_BOOT_COMPLETED`: Restarts the service on boot when **Start on device boot** is enabled.
@@ -58,11 +60,11 @@ Install on a connected device or emulator:
 
 ```bash
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-# Or install the 44 KB shrunk release APK (currently debug-signed for testing):
+# Or install the shrunk release APK:
 adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-## Emulator Shake Test
+## Emulator Tests
 
 On hosts without KVM, launch the headless API 26 `x86` emulator with TCG software emulation:
 
@@ -75,17 +77,23 @@ With an emulator attached via `adb`:
 ```bash
 adb shell am start -n com.example.shaketowake/.MainActivity
 # Tap "Start Shake to Wake" in the UI (ShakeWakeService is android:exported="false").
-# On the 320x640 AVD screen: adb shell input tap 160 242
 
 # Put the screen to sleep
 adb shell input keyevent 223
 
-# Simulate a two-peak shake (~3G, 1G rest, -3G, 1G rest)
+# Test 1: Simulate a two-peak shake (~3G, 1G rest, -3G, 1G rest)
 adb emu sensor set acceleration 0:9.81:0 && sleep 0.3
 adb emu sensor set acceleration 28:9.81:0 && sleep 0.2
 adb emu sensor set acceleration 0:9.81:0 && sleep 0.2
 adb emu sensor set acceleration -28:9.81:0 && sleep 0.2
 adb emu sensor set acceleration 0:9.81:0 && sleep 2
+
+# Test 2: Simulate fast double-click Volume Down
+adb shell input keyevent 223 && sleep 2
+adb emu event send EV_KEY:KEY_VOLUMEDOWN:1 EV_SYN:0:0 EV_KEY:KEY_VOLUMEDOWN:0 EV_SYN:0:0
+sleep 0.18
+adb emu event send EV_KEY:KEY_VOLUMEDOWN:1 EV_SYN:0:0 EV_KEY:KEY_VOLUMEDOWN:0 EV_SYN:0:0
+sleep 1.5
 
 # Verify display woke up and check logs
 adb shell dumpsys power | grep -E "mWakefulness=|Display Power"
